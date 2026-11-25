@@ -1,0 +1,23 @@
+# Segredos — nunca versionar
+.env
+*.key
+*.csr
+senha
+
+# Dados gerados (ficam nos volumes do Docker)
+volumes/
+*.db
+*.log
+testar.log
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# Editores / sistema
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
