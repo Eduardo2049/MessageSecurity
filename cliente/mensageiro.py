@@ -8,6 +8,7 @@ Uso: python mensageiro.py <usuario> <comando> [argumentos]
   diagnostico [--sem-certificado]     testa HTTPS/mTLS com o proxy                   (Etapa 3)
   enviar <destinatario> <texto>       envia mensagem cifrada de ponta a ponta        (Etapa 5)
   receber                             baixa, verifica e decifra as mensagens         (Etapa 6)
+  atacar <cenario|todos>              cenários da atacante Eva                       (Etapa 7)
 
 Senha do usuário: pedida no terminal, ou lida de SENHA_<USUARIO> (ex.: SENHA_ALICE).
 """
@@ -350,6 +351,11 @@ def cmd_receber(args) -> int:
     return 0
 
 
+def cmd_atacar(args) -> int:
+    import ataques  # só carrega o módulo de ataques quando ele é usado
+    return ataques.executar(args.usuario, args.cenario)
+
+
 # ===================================================================== argumentos
 
 def main(argv=None) -> int:
@@ -380,6 +386,11 @@ def main(argv=None) -> int:
     p.set_defaults(func=cmd_enviar)
 
     sub.add_parser("receber", help="baixa, verifica e decifra as mensagens").set_defaults(func=cmd_receber)
+
+    p = sub.add_parser("atacar", help="cenários da atacante Eva")
+    p.add_argument("cenario", help="sem-certificado, ac-falsa, publicar-como-bruno, ler-servidor, adulterar, "
+                                   "redirecionar, repetir, falsificar, trocar-chave, revogado ou todos")
+    p.set_defaults(func=cmd_atacar)
 
     args = parser.parse_args(argv)
     try:

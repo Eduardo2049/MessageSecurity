@@ -53,6 +53,7 @@ services:
       - dados_alice:/dados/alice
       - dados_bruno:/dados/bruno
       - dados_eva:/dados/eva
+      - servidor_dados:/invasao     # SÓ para o comando "atacar" (simula servidor invadido)
     networks: [mensageiro]
 
 networks:
