@@ -9,16 +9,19 @@ import datetime as dt
 import hashlib
 import json
 import os
+import time
 
 from cryptography import x509
-from cryptography.exceptions import InvalidTag
+from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from cryptography.x509.oid import NameOID
+from cryptography.x509.verification import PolicyBuilder, Store, VerificationError
 
 PROTOCOLO = "mensageiro-v1"
 ERRO_ABRIR_CHAVES = "não foi possível abrir as chaves: senha incorreta ou arquivo inválido"
@@ -26,6 +29,10 @@ ERRO_ABRIR_CHAVES = "não foi possível abrir as chaves: senha incorreta ou arqu
 
 class ErroChaves(Exception):
     """Falha ao abrir o arquivo de chaves (mensagem única: não revela qual parte falhou)."""
+
+
+class Recusa(Exception):
+    """Pacote ou envelope recusado; a mensagem é curta e vai para o usuário."""
 
 
 # =========================================================================== utilitários
@@ -147,3 +154,108 @@ def montar_pacote(usuario: str, chaves: dict, cert_pem: bytes, agora: dt.datetim
     }
     pacote["assinatura"] = b64(chaves["ed25519"].sign(canonico(pacote)))
     return pacote
+
+
+# =========================================================== Etapa 5: envio de ponta a ponta
+
+def impressao_do_pacote(pacote: dict) -> str:
+    """Impressão digital das chaves públicas de um pacote (para a fixação na primeira utilização)."""
+    try:
+        return impressao_digital(unb64(pacote["ed25519_pub"]), unb64(pacote["x25519_pub"]))
+    except (KeyError, TypeError, ValueError, binascii.Error):
+        raise Recusa("pacote de chaves malformado") from None
+
+
+def _conferir_revogacao(cert: x509.Certificate, lcr: x509.CertificateRevocationList,
+                        emissor: x509.Certificate, agora: dt.datetime) -> None:
+    if not lcr.is_signature_valid(emissor.public_key()):
+        raise Recusa("LCR com assinatura inválida")
+    if lcr.next_update_utc is None or lcr.next_update_utc < agora:
+        raise Recusa("LCR vencida")
+    if lcr.get_revoked_certificate_by_serial_number(cert.serial_number) is not None:
+        raise Recusa(f"certificado revogado ({cert.subject.rfc4514_string()})")
+
+
+def validar_pacote(pacote: dict, esperado: str, raiz: x509.Certificate, intermediaria: x509.Certificate,
+                   lcr_raiz: x509.CertificateRevocationList, lcr_intermediaria: x509.CertificateRevocationList,
+                   agora: dt.datetime | None = None) -> tuple:
+    """Valida o pacote sem confiar no servidor. Devolve (Ed25519PublicKey, X25519PublicKey).
+
+    Confere: dono do pacote, cadeia até a AC raiz do projeto e validade, nome do certificado,
+    revogação (LCR), vínculo das chaves com o certificado e assinatura do pacote.
+    """
+    agora = agora or dt.datetime.now(dt.timezone.utc)
+    if not isinstance(pacote, dict) or pacote.get("usuario") != esperado:
+        raise Recusa(f"o pacote não pertence a {esperado}")
+    try:
+        cert = x509.load_pem_x509_certificate(pacote["certificado"].encode("ascii"))
+        ed_bytes, x_bytes = unb64(pacote["ed25519_pub"]), unb64(pacote["x25519_pub"])
+        vinculo, assinatura = unb64(pacote["vinculo"]), unb64(pacote["assinatura"])
+    except (KeyError, TypeError, ValueError, binascii.Error):
+        raise Recusa("pacote de chaves malformado") from None
+
+    # 1. cadeia até a AC raiz do projeto, validade e uso clientAuth
+    try:
+        PolicyBuilder().store(Store([raiz])).time(agora).build_client_verifier().verify(cert, [intermediaria])
+    except VerificationError as erro:
+        raise Recusa(f"certificado de {esperado} inválido: {erro}") from None
+
+    # 2. o certificado é mesmo de quem diz ser
+    nomes = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    if not nomes or nomes[0].value != esperado:
+        raise Recusa(f"o certificado do pacote não é de {esperado}")
+
+    # 3. revogação: o usuário na LCR da intermediária e a intermediária na LCR da raiz
+    _conferir_revogacao(cert, lcr_intermediaria, intermediaria, agora)
+    _conferir_revogacao(intermediaria, lcr_raiz, raiz, agora)
+
+    # 4. vínculo: a chave do certificado assinou as chaves Ed25519 e X25519
+    try:
+        cert.public_key().verify(vinculo, dados_vinculo(esperado, ed_bytes, x_bytes), ec.ECDSA(hashes.SHA256()))
+    except (InvalidSignature, TypeError):
+        raise Recusa("o vínculo das chaves com o certificado não confere") from None
+
+    # 5. assinatura Ed25519 do pacote inteiro
+    ed_pub = Ed25519PublicKey.from_public_bytes(ed_bytes)
+    sem_assinatura = {k: v for k, v in pacote.items() if k != "assinatura"}
+    try:
+        ed_pub.verify(assinatura, canonico(sem_assinatura))
+    except InvalidSignature:
+        raise Recusa("assinatura do pacote inválida") from None
+
+    return ed_pub, X25519PublicKey.from_public_bytes(x_bytes)
+
+
+def derivar_chave(segredo: bytes, sal: bytes, de: str, para: str) -> bytes:
+    """HKDF-SHA256 -> 32 bytes; o info amarra a chave ao protocolo, ao remetente e ao destinatário."""
+    info = f"{PROTOCOLO}|{de}|{para}".encode("utf-8")
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=sal, info=info).derive(segredo)
+
+
+def dados_assinados(cabecalho: dict, nonce: bytes, cifrado: bytes) -> bytes:
+    """cabeçalho || nonce || cifrado, com o tamanho do cabeçalho na frente para não haver ambiguidade."""
+    aad = canonico(cabecalho)
+    return len(aad).to_bytes(4, "big") + aad + nonce + cifrado
+
+
+def montar_envelope(de: str, para: str, texto: str, ed_priv_remetente: Ed25519PrivateKey,
+                    x_pub_destinatario: X25519PublicKey, agora: int | None = None) -> dict:
+    """Passos 3 a 8 do envio: chave efêmera, X25519, HKDF, cabeçalho, AES-256-GCM com AAD e Ed25519."""
+    efemera = X25519PrivateKey.generate()                       # 3. par efêmero, só desta mensagem
+    segredo = efemera.exchange(x_pub_destinatario)              # 4. segredo compartilhado
+    sal = os.urandom(16)
+    chave = derivar_chave(segredo, sal, de, para)               # 5. chave da mensagem
+    cabecalho = {                                               # 6. cabeçalho (vai legível, mas autenticado)
+        "versao": 1,
+        "de": de,
+        "para": para,
+        "id": b64(os.urandom(16)),
+        "momento": int(agora if agora is not None else time.time()),
+        "efemera_pub": b64(efemera.public_key().public_bytes_raw()),
+        "sal": b64(sal),
+    }
+    nonce = os.urandom(12)
+    cifrado = AESGCM(chave).encrypt(nonce, texto.encode("utf-8"), canonico(cabecalho))      # 7.
+    assinatura = ed_priv_remetente.sign(dados_assinados(cabecalho, nonce, cifrado))       # 8.
+    del chave, segredo, efemera   # o Python não garante apagar da memória; ver limitações no README
+    return {"cabecalho": cabecalho, "nonce": b64(nonce), "cifrado": b64(cifrado), "assinatura": b64(assinatura)}

@@ -8,6 +8,7 @@ qualquer requisição sem verificação SUCCESS do proxy é recusada.
 import json
 import os
 import sqlite3
+import time
 
 from flask import Flask, abort, g, jsonify, request
 from werkzeug.exceptions import HTTPException
@@ -18,6 +19,12 @@ ESQUEMA = """
 CREATE TABLE IF NOT EXISTS chaves (
     usuario TEXT PRIMARY KEY,
     pacote  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mensagens (
+    id          TEXT PRIMARY KEY,
+    para        TEXT NOT NULL,
+    envelope    TEXT NOT NULL,
+    recebido_em INTEGER NOT NULL
 );
 """
 
@@ -114,6 +121,29 @@ def obter_chaves(usuario: str):
     if linha is None:
         abort(404, f"usuário {usuario} não publicou chaves")
     return json.loads(linha["pacote"])
+
+
+# --- caixas de entrada (Etapas 5 e 6)
+
+@app.post("/mensagens")
+def enviar_mensagem():
+    envelope = request.get_json(silent=True)
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("cabecalho"), dict):
+        abort(400, "envelope JSON inválido")
+    cab = envelope["cabecalho"]
+    if cab.get("de") != g.usuario:
+        abort(403, "o remetente do cabeçalho difere do certificado apresentado")
+    if not cab.get("id") or not cab.get("para"):
+        abort(400, "cabeçalho sem id ou destinatário")
+    try:
+        db().execute(
+            "INSERT INTO mensagens (id, para, envelope, recebido_em) VALUES (?, ?, ?, ?)",
+            (cab["id"], cab["para"], json.dumps(envelope), int(time.time())),
+        )
+        db().commit()
+    except sqlite3.IntegrityError:
+        abort(409, "já existe um envelope com este id")
+    return {"armazenado": cab["id"]}, 201
 
 
 criar_tabelas()

@@ -6,6 +6,7 @@ Uso: python mensageiro.py <usuario> <comando> [argumentos]
   publicar                            guarda o certificado e publica o pacote        (Etapa 4)
   diretorio                           lista quem publicou chaves no servidor         (Etapa 4)
   diagnostico [--sem-certificado]     testa HTTPS/mTLS com o proxy                   (Etapa 3)
+  enviar <destinatario> <texto>       envia mensagem cifrada de ponta a ponta        (Etapa 5)
 
 Senha do usuário: pedida no terminal, ou lida de SENHA_<USUARIO> (ex.: SENHA_ALICE).
 """
@@ -15,8 +16,10 @@ import json
 import os
 import sys
 import tempfile
+from urllib.parse import quote
 
 import requests
+from cryptography import x509
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 import cripto
@@ -24,6 +27,8 @@ import rede
 
 DADOS = os.environ.get("MENSAGEIRO_DADOS", "/dados")
 TROCA = os.environ.get("MENSAGEIRO_TROCA", "/troca")
+PUBLICO = os.environ.get("MENSAGEIRO_PUBLICO", "/publico")
+ESTADO_LOCAL = ("fixadas.json",)                          # chaves fixadas na primeira utilização
 
 
 class ErroUso(Exception):
@@ -91,6 +96,17 @@ class Usuario:
             self._sessao = rede.sessao(self.cert_pem, self.chaves["p256"])
         return self._sessao
 
+    def ler_json(self, nome: str, padrao):
+        try:
+            with open(os.path.join(self.pasta, nome), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return padrao
+
+    def salvar_json(self, nome: str, dados) -> None:
+        os.makedirs(self.pasta, exist_ok=True)
+        self._gravar_json(os.path.join(self.pasta, nome), dados)
+
     @staticmethod
     def _gravar_json(caminho: str, dados) -> None:
         pasta = os.path.dirname(caminho)
@@ -115,6 +131,53 @@ def erro_http(resposta: requests.Response) -> str:
         return f"HTTP {resposta.status_code}"
 
 
+def material_publico() -> tuple:
+    """Raiz, intermediária e LCRs publicadas pela AC (volume /publico, somente leitura)."""
+    def ler(nome):
+        with open(os.path.join(PUBLICO, nome), "rb") as f:
+            return f.read()
+    try:
+        return (
+            x509.load_pem_x509_certificate(ler("raiz.pem")),
+            x509.load_pem_x509_certificate(ler("intermediaria.pem")),
+            x509.load_pem_x509_crl(ler("lcr_raiz.pem")),
+            x509.load_pem_x509_crl(ler("lcr_intermediaria.pem")),
+        )
+    except (OSError, ValueError) as erro:
+        raise ErroUso(f"material público da AC indisponível em {PUBLICO}: {erro}") from None
+
+
+def obter_pacote(usuario: Usuario, outro: str, aceitar: bool = False, interativo: bool = False) -> tuple:
+    """Baixa e valida o pacote de chaves de outro usuário, sem confiar no servidor.
+
+    A chave fixada é conferida ANTES das demais validações, para o alerta aparecer sempre que mudar.
+    """
+    resposta = api(usuario.sessao(), "GET", f"/chaves/{quote(outro, safe='')}")
+    if resposta.status_code == 404:
+        raise cripto.Recusa(f"{outro} não publicou chaves")
+    if resposta.status_code != 200:
+        raise ErroUso(f"não foi possível obter as chaves de {outro} ({erro_http(resposta)})")
+    pacote = resposta.json()
+
+    impressao = cripto.impressao_do_pacote(pacote)
+    fixadas = usuario.ler_json("fixadas.json", {})
+    anterior = fixadas.get(outro)
+    if anterior and anterior != impressao:
+        print(f"ATENÇÃO: as chaves de {outro} mudaram desde o último contato!")
+        print(f"  fixada: {anterior[:32]}…")
+        print(f"  agora:  {impressao[:32]}…")
+        confirmado = aceitar or (interativo and sys.stdin.isatty()
+                                 and input("Confirmar a nova chave? [s/N] ").strip().lower() == "s")
+        if not confirmado:
+            raise cripto.Recusa(f"chave de {outro} alterada")
+
+    chaves = cripto.validar_pacote(pacote, outro, *material_publico())
+    if anterior != impressao:
+        fixadas[outro] = impressao
+        usuario.salvar_json("fixadas.json", fixadas)
+    return chaves
+
+
 # ======================================================================= comandos
 
 def cmd_registrar(args) -> int:
@@ -125,6 +188,10 @@ def cmd_registrar(args) -> int:
     chaves = cripto.gerar_chaves()
     usuario.segredos = {**cripto.exportar_chaves(chaves), "certificado": None}
     usuario.salvar()
+    for nome in ESTADO_LOCAL:            # chaves novas: descarta o estado local anterior
+        caminho = os.path.join(usuario.pasta, nome)
+        if os.path.exists(caminho):
+            os.remove(caminho)
     pedido = os.path.join(TROCA, "pedidos", f"{args.usuario}.csr")
     os.makedirs(os.path.dirname(pedido), exist_ok=True)
     with open(pedido, "wb") as f:
@@ -185,6 +252,32 @@ def cmd_diagnostico(args) -> int:
     return 0 if resposta.ok else 1
 
 
+def enviar_mensagem(usuario: Usuario, destinatario: str, texto: str,
+                    aceitar: bool = False, interativo: bool = False) -> str:
+    """Passos 1 a 9 do envio. Devolve o id da mensagem."""
+    if usuario.chaves is None:
+        usuario.abrir()
+    _, x_pub = obter_pacote(usuario, destinatario, aceitar, interativo)        # 1 e 2
+    envelope = cripto.montar_envelope(usuario.nome, destinatario, texto,      # 3 a 8
+                                      usuario.chaves["ed25519"], x_pub)
+    resposta = api(usuario.sessao(), "POST", "/mensagens", json=envelope)       # 9
+    if resposta.status_code != 201:
+        raise ErroUso(f"o servidor recusou o envio ({erro_http(resposta)})")
+    return envelope["cabecalho"]["id"]
+
+
+def cmd_enviar(args) -> int:
+    usuario = Usuario(args.usuario).abrir()
+    try:
+        id_mensagem = enviar_mensagem(usuario, args.destinatario, args.texto,
+                                      aceitar=args.aceitar_nova_chave, interativo=True)
+    except cripto.Recusa as motivo:
+        print(f"envio cancelado: {motivo}")
+        return 1
+    print(f"mensagem cifrada enviada a {args.destinatario} (id {id_mensagem})")
+    return 0
+
+
 # ===================================================================== argumentos
 
 def main(argv=None) -> int:
@@ -207,6 +300,12 @@ def main(argv=None) -> int:
     p.add_argument("--chave", help="chave PEM de teste, sem senha")
     p.add_argument("--sem-certificado", action="store_true", help="conecta sem certificado de cliente")
     p.set_defaults(func=cmd_diagnostico)
+
+    p = sub.add_parser("enviar", help="envia mensagem cifrada de ponta a ponta")
+    p.add_argument("destinatario")
+    p.add_argument("texto")
+    p.add_argument("--aceitar-nova-chave", action="store_true", help="confirma chave alterada do destinatário")
+    p.set_defaults(func=cmd_enviar)
 
     args = parser.parse_args(argv)
     try:
