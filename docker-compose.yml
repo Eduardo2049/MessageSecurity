@@ -5,7 +5,11 @@ services:
     build: ./ac
     command: ["sleep", "infinity"]
     volumes:
-      - ac_dados:/ac
+      - ./ac:/opt/ac:ro             # configs e scripts da AC (somente leitura)
+      - ac_dados:/ac                # chaves cifradas das ACs, index.txt, serial
+      - publico:/publico            # raiz.pem, intermediaria.pem, cadeia.pem, LCRs
+      - proxy_tls:/proxy_tls        # certificado, chave e senha do servidor (usados na Etapa 3)
+      - troca:/troca                # CSRs dos usuários e certificados emitidos
     networks: [mensageiro]
 
   servidor:
@@ -31,6 +35,8 @@ services:
     working_dir: /app
     volumes:
       - ./cliente:/app
+      - publico:/publico:ro         # certificado raiz e LCR (só leitura)
+      - troca:/troca                # entrega o CSR e recebe o certificado
       - dados_alice:/dados/alice
       - dados_bruno:/dados/bruno
       - dados_eva:/dados/eva
@@ -41,6 +47,9 @@ networks:
 
 volumes:
   ac_dados:
+  publico:
+  proxy_tls:
+  troca:
   servidor_dados:
   dados_alice:
   dados_bruno:

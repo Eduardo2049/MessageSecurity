@@ -1,0 +1,39 @@
+# AC RAIZ — usada apenas para emitir a AC intermediária e a LCR da própria raiz.
+# A matrícula vai no nome comum (CN), como o enunciado exige.
+
+[ ca ]
+default_ca = ac_raiz
+
+[ ac_raiz ]
+dir              = /ac/raiz
+database         = $dir/index.txt
+serial           = $dir/serial
+crlnumber        = $dir/crlnumber
+new_certs_dir    = $dir/emitidos
+certificate      = $dir/cert.pem
+private_key      = $dir/chave.pem
+default_md       = sha384
+default_crl_days = 365          # a LCR da raiz é gerada uma única vez
+policy           = politica
+copy_extensions  = none         # extensões sempre vêm deste arquivo, nunca do CSR
+
+[ politica ]
+commonName = supplied
+
+[ req ]
+distinguished_name = dn
+prompt             = no
+
+[ dn ]
+CN = AC Raiz Mensageiro 20221002801935
+
+[ v3_raiz ]
+basicConstraints     = critical, CA:TRUE
+keyUsage             = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+
+[ v3_intermediaria ]
+basicConstraints       = critical, CA:TRUE, pathlen:0
+keyUsage               = critical, keyCertSign, cRLSign
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
