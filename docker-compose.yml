@@ -1,3 +1,10 @@
+# Mensageiro Seguro — Criptografia Aplicada (PUC Goiás)
+#
+# Redes:
+#   mensageiro -> cliente, proxy e ac   (o cliente só enxerga o proxy)
+#   interna    -> proxy e servidor      (o servidor não fica acessível ao cliente)
+# Porta publicada no hospedeiro: somente 8443 (proxy).
+
 name: mensageiro
 
 services:
@@ -8,33 +15,39 @@ services:
       - ./ac:/opt/ac:ro             # configs e scripts da AC (somente leitura)
       - ac_dados:/ac                # chaves cifradas das ACs, index.txt, serial
       - publico:/publico            # raiz.pem, intermediaria.pem, cadeia.pem, LCRs
-      - proxy_tls:/proxy_tls        # certificado, chave e senha do servidor (usados na Etapa 3)
+      - proxy_tls:/proxy_tls        # certificado, chave e senha do servidor
       - troca:/troca                # CSRs dos usuários e certificados emitidos
     networks: [mensageiro]
 
   servidor:
     build: ./servidor
-    expose: ["8000"]          # só dentro da rede; nada publicado no hospedeiro
+    expose: ["8000"]                # sem "ports": inalcançável a partir do hospedeiro
     volumes:
       - servidor_dados:/dados
-    networks: [mensageiro]
+    networks: [interna]             # só o proxy alcança o servidor
 
   proxy:
     image: nginx:stable-alpine
-    ports: ["8443:8443"]      # única porta publicada
+    # Espera a AC gerar os arquivos de TLS antes de iniciar o nginx.
+    command: ["sh", "-c", "until [ -f /etc/nginx/tls/servidor_cadeia.pem ] && [ -f /publico/lcr.pem ]; do echo 'proxy: aguardando certificados da AC (rode ./ac.sh recriar)'; sleep 3; done; exec nginx -g 'daemon off;'"]
+    ports: ["8443:8443"]            # única porta publicada
     volumes:
       - ./proxy/nginx.conf:/etc/nginx/nginx.conf:ro
+      - publico:/publico:ro         # cadeia da AC e LCR
+      - proxy_tls:/etc/nginx/tls:ro # certificado, chave e senha do servidor
     depends_on: [servidor]
+    restart: unless-stopped
     networks:
       mensageiro:
-        aliases: [mensageiro.lab]
+        aliases: [mensageiro.lab]   # nome que bate com o SAN do certificado
+      interna: {}
 
   cliente:
     build: ./cliente
     command: ["sleep", "infinity"]
     working_dir: /app
     volumes:
-      - ./cliente:/app
+      - ./cliente:/app              # código editável sem rebuild
       - publico:/publico:ro         # certificado raiz e LCR (só leitura)
       - troca:/troca                # entrega o CSR e recebe o certificado
       - dados_alice:/dados/alice
@@ -44,6 +57,7 @@ services:
 
 networks:
   mensageiro: {}
+  interna: {}
 
 volumes:
   ac_dados:
