@@ -7,12 +7,15 @@ Uso: python mensageiro.py <usuario> <comando> [argumentos]
   diretorio                           lista quem publicou chaves no servidor         (Etapa 4)
   diagnostico [--sem-certificado]     testa HTTPS/mTLS com o proxy                   (Etapa 3)
   enviar <destinatario> <texto>       envia mensagem cifrada de ponta a ponta        (Etapa 5)
+  receber                             baixa, verifica e decifra as mensagens         (Etapa 6)
 
 Senha do usuário: pedida no terminal, ou lida de SENHA_<USUARIO> (ex.: SENHA_ALICE).
 """
 import argparse
+import datetime as dt
 import getpass
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -28,7 +31,7 @@ import rede
 DADOS = os.environ.get("MENSAGEIRO_DADOS", "/dados")
 TROCA = os.environ.get("MENSAGEIRO_TROCA", "/troca")
 PUBLICO = os.environ.get("MENSAGEIRO_PUBLICO", "/publico")
-ESTADO_LOCAL = ("fixadas.json",)                          # chaves fixadas na primeira utilização
+ESTADO_LOCAL = ("fixadas.json", "ids_recebidos.json")     # chaves fixadas e ids já recebidos
 
 
 class ErroUso(Exception):
@@ -113,6 +116,18 @@ class Usuario:
         with tempfile.NamedTemporaryFile("w", dir=pasta, delete=False, encoding="utf-8") as f:
             json.dump(dados, f, indent=2, ensure_ascii=False)
         os.replace(f.name, caminho)
+
+    def registro(self) -> logging.Logger:
+        """Log técnico em /dados/<usuario>/mensageiro.log (as mensagens na tela ficam curtas)."""
+        log = logging.getLogger(f"mensageiro.{self.nome}")
+        if not log.handlers:
+            os.makedirs(self.pasta, exist_ok=True)
+            arquivo = logging.FileHandler(os.path.join(self.pasta, "mensageiro.log"), encoding="utf-8")
+            arquivo.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            log.addHandler(arquivo)
+            log.setLevel(logging.INFO)
+            log.propagate = False
+        return log
 
 
 # ======================================================================== servidor
@@ -278,6 +293,63 @@ def cmd_enviar(args) -> int:
     return 0
 
 
+def receber_mensagens(usuario: Usuario) -> list:
+    """Baixa os envelopes e aplica as 6 verificações. Devolve uma lista de resultados."""
+    if usuario.chaves is None:
+        usuario.abrir()
+    log = usuario.registro()
+    resposta = api(usuario.sessao(), "GET", "/mensagens")
+    if resposta.status_code != 200:
+        raise ErroUso(f"não foi possível baixar as mensagens ({erro_http(resposta)})")
+    ids = set(usuario.ler_json("ids_recebidos.json", []))
+    resultados = []
+    for envelope in resposta.json()["envelopes"]:
+        cab = envelope.get("cabecalho") if isinstance(envelope, dict) else None
+        de = cab.get("de", "?") if isinstance(cab, dict) else "?"
+        id_mensagem = cab.get("id") if isinstance(cab, dict) else None
+        processado = False
+        try:
+            if not isinstance(cab, dict) or not isinstance(de, str):
+                raise cripto.Recusa("envelope malformado")
+            if cab.get("para") != usuario.nome:                                # 1. destinatário
+                raise cripto.Recusa("destinatário não confere")
+            ed_pub, _ = obter_pacote(usuario, de)                               # 2. pacote do remetente
+            texto = cripto.abrir_envelope(envelope, usuario.nome, usuario.chaves["x25519"],
+                                          ed_pub, ids)                          # 3 a 6
+            ids.add(id_mensagem)
+            usuario.salvar_json("ids_recebidos.json", sorted(ids))
+            momento = dt.datetime.fromtimestamp(cab["momento"], dt.timezone.utc).strftime("%d/%m %H:%M UTC")
+            resultados.append({"id": id_mensagem, "de": de, "aceita": True, "texto": texto, "momento": momento})
+            log.info("aceita: de=%s id=%s", de, id_mensagem)
+            processado = True
+        except cripto.Recusa as motivo:
+            resultados.append({"id": id_mensagem, "de": de, "aceita": False, "motivo": str(motivo)})
+            log.warning("recusada: de=%s id=%s motivo=%s envelope=%s",
+                        de, id_mensagem, motivo, json.dumps(envelope)[:4000])
+            processado = True
+        finally:
+            # aceita ou descartada: confirma ao servidor, que remove o envelope da caixa
+            if processado and isinstance(id_mensagem, str):
+                api(usuario.sessao(), "DELETE", f"/mensagens/{quote(id_mensagem, safe='')}")
+    return resultados
+
+
+def mostrar(usuario: str, resultados: list) -> None:
+    if not resultados:
+        print(f"nenhuma mensagem nova para {usuario}")
+    for r in resultados:
+        if r["aceita"]:
+            print(f"[{r['de']} → {usuario}, {r['momento']}] {r['texto']}")
+        else:
+            print(f"RECUSADA (de {r['de']}): {r['motivo']}")
+
+
+def cmd_receber(args) -> int:
+    usuario = Usuario(args.usuario)
+    mostrar(args.usuario, receber_mensagens(usuario))
+    return 0
+
+
 # ===================================================================== argumentos
 
 def main(argv=None) -> int:
@@ -306,6 +378,8 @@ def main(argv=None) -> int:
     p.add_argument("texto")
     p.add_argument("--aceitar-nova-chave", action="store_true", help="confirma chave alterada do destinatário")
     p.set_defaults(func=cmd_enviar)
+
+    sub.add_parser("receber", help="baixa, verifica e decifra as mensagens").set_defaults(func=cmd_receber)
 
     args = parser.parse_args(argv)
     try:

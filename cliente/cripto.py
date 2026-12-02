@@ -259,3 +259,46 @@ def montar_envelope(de: str, para: str, texto: str, ed_priv_remetente: Ed25519Pr
     assinatura = ed_priv_remetente.sign(dados_assinados(cabecalho, nonce, cifrado))       # 8.
     del chave, segredo, efemera   # o Python não garante apagar da memória; ver limitações no README
     return {"cabecalho": cabecalho, "nonce": b64(nonce), "cifrado": b64(cifrado), "assinatura": b64(assinatura)}
+
+
+# ================================================== Etapa 6: recebimento e verificações
+
+JANELA_PASSADO = 7 * 24 * 3600   # aceita mensagens de até 7 dias atrás
+JANELA_FUTURO = 5 * 60           # e até 5 minutos no futuro (diferença de relógio)
+
+
+def abrir_envelope(envelope: dict, eu: str, x_priv: X25519PrivateKey, ed_pub_remetente: Ed25519PublicKey,
+                   ids_recebidos: set, agora: int | None = None) -> str:
+    """Verificações 1 e 3 a 6 do recebimento, nesta ordem (a 2, o pacote do remetente, é feita antes).
+
+    Levanta Recusa com o motivo; só decifra depois de conferir a assinatura.
+    """
+    agora = int(agora if agora is not None else time.time())
+    try:
+        cab = envelope["cabecalho"]
+        de, para, id_mensagem, momento = cab["de"], cab["para"], cab["id"], cab["momento"]
+        nonce, cifrado = unb64(envelope["nonce"]), unb64(envelope["cifrado"])
+        assinatura = unb64(envelope["assinatura"])
+        efemera_pub = X25519PublicKey.from_public_bytes(unb64(cab["efemera_pub"]))
+        sal = unb64(cab["sal"])
+    except (KeyError, TypeError, ValueError, binascii.Error):
+        raise Recusa("envelope malformado") from None
+
+    if para != eu:                                                          # 1. destinatário
+        raise Recusa("destinatário não confere")
+    try:                                                                    # 3. assinatura Ed25519
+        ed_pub_remetente.verify(assinatura, dados_assinados(cab, nonce, cifrado))
+    except InvalidSignature:
+        raise Recusa("assinatura inválida") from None
+    if not isinstance(momento, int) or not (agora - JANELA_PASSADO <= momento <= agora + JANELA_FUTURO):
+        raise Recusa("mensagem fora da janela de tempo")                    # 4. carimbo de tempo
+    if id_mensagem in ids_recebidos:                                        # 5. repetição
+        raise Recusa("mensagem repetida")
+    chave = derivar_chave(x_priv.exchange(efemera_pub), sal, de, eu)
+    try:                                                                    # 6. AES-GCM com o cabeçalho como AAD
+        texto = AESGCM(chave).decrypt(nonce, cifrado, canonico(cab))
+    except InvalidTag:
+        raise Recusa("conteúdo adulterado") from None
+    finally:
+        del chave
+    return texto.decode("utf-8")

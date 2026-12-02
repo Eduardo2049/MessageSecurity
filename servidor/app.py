@@ -146,4 +146,23 @@ def enviar_mensagem():
     return {"armazenado": cab["id"]}, 201
 
 
+@app.get("/mensagens")
+def caixa_de_entrada():
+    linhas = db().execute(
+        "SELECT envelope FROM mensagens WHERE para = ? ORDER BY recebido_em", (g.usuario,)
+    ).fetchall()
+    return {"envelopes": [json.loads(linha["envelope"]) for linha in linhas]}
+
+
+@app.delete("/mensagens/<id_mensagem>")
+def confirmar_recebimento(id_mensagem: str):
+    cursor = db().execute(
+        "DELETE FROM mensagens WHERE id = ? AND para = ?", (id_mensagem, g.usuario)
+    )
+    db().commit()
+    if cursor.rowcount == 0:
+        abort(404, "envelope não encontrado na sua caixa")
+    return "", 204
+
+
 criar_tabelas()
