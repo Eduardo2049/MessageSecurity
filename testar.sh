@@ -96,6 +96,8 @@ teste "o envelope no servidor não contém o texto" nao cli grep -aq "glicemia" 
 teste "Bruno recebe e lê a mensagem de Alice" contem "Laudo 2231: glicemia 92 mg/dL" msg bruno receber
 teste "Bruno responde a Alice" contem "enviada a alice" msg bruno enviar alice "Recebido, obrigado."
 teste "Alice lê a resposta de Bruno" contem "Recebido, obrigado." msg alice receber
+teste "envelopes entregues são removidos do servidor" contem "pendentes: 0" \
+  cli python -c "import os, sqlite3; print('pendentes:', sqlite3.connect(os.environ.get('MENSAGEIRO_INVASAO', '/invasao/mensageiro.db')).execute('SELECT COUNT(*) FROM mensagens').fetchone()[0])"
 
 echo "== Etapa 7 — ataques da Eva"
 for c in sem-certificado ac-falsa publicar-como-bruno ler-servidor adulterar redirecionar repetir falsificar trocar-chave; do

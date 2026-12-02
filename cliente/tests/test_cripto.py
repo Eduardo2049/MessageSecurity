@@ -216,6 +216,12 @@ def test_mesmo_texto_gera_envelopes_diferentes(usuarios):
         assert a["cabecalho"][campo] != b["cabecalho"][campo]
 
 
+def test_id_da_mensagem_e_seguro_para_url(usuarios):
+    # o id vai na URL de confirmação (DELETE /mensagens/<id>): 16 bytes em hexadecimal
+    id_mensagem = envelope_de(usuarios)["cabecalho"]["id"]
+    assert len(id_mensagem) == 32 and all(c in "0123456789abcdef" for c in id_mensagem)
+
+
 def test_envelope_nao_contem_o_texto(usuarios):
     assert "glicemia" not in json.dumps(envelope_de(usuarios))
 

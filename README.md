@@ -155,6 +155,8 @@ envelope = {
 chave = HKDF-SHA256( X25519(efêmera, X25519 do destinatário), sal, info = "mensageiro-v1|de|para" )
 ```
 
+O `id` são 16 bytes aleatórios em hexadecimal, porque ele vai na URL de confirmação de recebimento (`DELETE /mensagens/<id>`).
+
 Antes de cifrar, o cliente baixa o pacote do destinatário e valida tudo localmente, sem confiar no servidor: cadeia até a raiz do projeto, validade, LCR, nome do certificado, vínculo e assinatura do pacote. As chaves do destinatário ficam fixadas (SHA-256) na primeira utilização; se mudarem, o envio para com um alerta até haver confirmação explícita.
 
 ### Recebimento (Etapa 6)

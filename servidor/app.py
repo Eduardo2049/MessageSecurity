@@ -154,7 +154,7 @@ def caixa_de_entrada():
     return {"envelopes": [json.loads(linha["envelope"]) for linha in linhas]}
 
 
-@app.delete("/mensagens/<id_mensagem>")
+@app.delete("/mensagens/<path:id_mensagem>")
 def confirmar_recebimento(id_mensagem: str):
     cursor = db().execute(
         "DELETE FROM mensagens WHERE id = ? AND para = ?", (id_mensagem, g.usuario)

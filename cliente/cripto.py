@@ -249,7 +249,7 @@ def montar_envelope(de: str, para: str, texto: str, ed_priv_remetente: Ed25519Pr
         "versao": 1,
         "de": de,
         "para": para,
-        "id": b64(os.urandom(16)),
+        "id": os.urandom(16).hex(),                            # 16 bytes aleatórios, seguro para URL
         "momento": int(agora if agora is not None else time.time()),
         "efemera_pub": b64(efemera.public_key().public_bytes_raw()),
         "sal": b64(sal),
